@@ -75,6 +75,85 @@ Env aliases seen in the wild:
 
 Point local `.env` files at the **same** bucket + DB; do not symlink one `.env` across repos.
 
+## Signals: real-time change monitoring (added 2026-11-07)
+
+A second, lighter spine for **"something just changed"**: headlines, not documents. The crawler's
+`regwatch` service (`watch_service.py`, long-running) polls regulator, government, legislation,
+Parliament, EU-institution, events and news feeds every few minutes and writes two tables in the
+same MySQL. It never fetches full text for these rows; full capture still goes through
+`regulation_documents` + S3.
+
+### `reg_watch_sources` (crawler-owned)
+
+`id` (string, `REG:slug`, PK), `name`, `regulator`, `jurisdiction` (`GB`, `EU`, ISO-2 for a member
+state, `GL` for global news), `source_kind`, `adapter` (`rss`, `atom`, `govuk_search`, `sitemap_delta`,
+`gdelt`, `gnews`, `json_api`), `url`, `tier` (`P1` 3 min, `P2` 15 min, `P3` 60 min), `cadence_s`,
+`enabled`, `licence`, `etag`, `last_modified`, `last_checked_at`, `last_ok_at`, `last_new_at`,
+`last_status` (`ok`, `not_modified`, `error`, `disabled`), `last_error`, `consecutive_failures`,
+`items_total`.
+
+### `reg_signals` (crawler-owned, append-mostly)
+
+| column | meaning |
+|---|---|
+| `id` | BIGINT auto-increment. **Consumers tail by `id > cursor`**; ids only grow. |
+| `url_hash` | sha256 of `canonical_url`, **UNIQUE**. One row per canonical URL. |
+| `url`, `canonical_url` | as published / normalised (lower-case host, no fragment, no `utm_*`) |
+| `source_id` | FK-ish to `reg_watch_sources.id` (first source that saw it) |
+| `regulator`, `jurisdiction`, `source_kind` | `source_kind` ∈ `regulator`, `government`, `legislation`, `parliament`, `eu_institution`, `news`, `events` |
+| `signal_type` | `consultation`, `policy_statement`, `final_rule`, `guidance`, `dear_ceo`, `enforcement`, `speech`, `press_release`, `legislation`, `bill`, `sanctions`, `event`, `statistics`, `news`, `other` |
+| `tier_hint` | advisory, same vocabulary as CGA `instrument_tier` (`binding_rule`, `supervisory_guidance`, `consultation`, …). CGA may disagree. |
+| `title`, `snippet` | snippet ≤ 500 chars, from the feed description only |
+| `published_at`, `first_seen_at`, `updated_at` | UTC. `published_at` falls back to `first_seen_at` when a feed has no date. |
+| `event_date`, `closing_date`, `effective_date` | DATE, nullable, extracted by rules |
+| `topics` | JSON list of taxonomy slugs |
+| `cluster_id` | id of the first signal in a near-duplicate cluster (title simhash, 72 h window); equals `id` for a cluster head |
+| `version`, `content_hash` | `version` starts at 1 and increments when the feed entry's title/snippet hash changes (`amended`) |
+| `publisher` | outlet name for news rows, else the regulator |
+| `lang`, `raw` | language code; small JSON of the original entry fields |
+
+Ownership: the crawler writes both tables. **The API never writes them**; it keeps its own state
+(`reg_watchlists`, `reg_signal_matches`, `reg_delivery_log`, `regwatch_state`) keyed by
+`reg_signals.id`, and links a signal to a `regulation_documents` row by URL on its own side.
+
+Crawler `is_alert` and CGA `ALERTABLE_TIERS` (below) stay as they are. Signals are the place where
+enforcement, speeches and Dear CEO letters reach a user, so neither definition needs widening.
+
+## FCA Handbook (added 2026-11-16)
+
+The crawler job `FCA:handbook` (`c2r-inventory-kit` `regulators/fca/handbook_api.py`, hourly)
+reads the FCA Handbook API (`https://api.handbook.fca.org.uk`, Bearer token
+`FCA_HANDBOOK_API_KEY`) and diffs it provision by provision. Licence tier **AMBER**: retrieval and
+internal use, not SLM training.
+
+Tables, all **crawler-owned**; the API reads them and never writes them:
+
+| table | one row per | notes |
+|---|---|---|
+| `fca_handbook_nodes` | block, sourcebook, chapter, section (`entity_id`, e.g. `sysc4`) | `last_modified` today; `future_modified` = latest change date within 180 days; `deleted` 0/1 |
+| `fca_handbook_provisions` | (`chapter_id`, `provision_id`, `timeline`) | `timeline` `current` (in force today) or `future` (only provisions that differ at the horizon); `text` is plain text; `sha` = sha256(name, type, text); `instruments` JSON |
+| `fca_handbook_changes` | provision change | `kind` added / modified / deleted, `timeline`, `effective_from`, old/new text (2,000 chars), `signal_id` |
+
+Outputs per changed chapter:
+
+- **One `regulation_documents` row**: `regulator=FCA`, `document_type=handbook`,
+  `url=https://handbook.fca.org.uk/handbook/{chapter_id}`, `is_alert=0`,
+  `content_category=BINDING_REGULATION`. Its object, at
+  `United Kingdom/FCA/handbook/{SOURCEBOOK}/{chapter_id}.txt`, is **rewritten under the same key**
+  when the chapter changes. The file starts `#! c2r-fca-handbook v1` and uses `#` chapter,
+  `## section` and `### provision` lines. The API parses it one section per provision. It keeps
+  the ETag it indexed in `metadata_json.indexed_etag` and re-indexes when the listing shows a new
+  one. The poller never raises an alert for these documents.
+- **One `reg_signals` row**: `source_id=FCA:handbook_api` (a `reg_watch_sources` row, adapter
+  `fca_handbook`, P3), `signal_type=final_rule`. The URL depends on the change:
+  - in force now: the chapter URL;
+  - coming into force: `…/{chapter_id}?timeline=YYYY-MM-DD`, with `effective_date` set.
+
+  A later change to the same chapter amends the row (`version` + 1). RegPulse alerts come from
+  this signal, and it links to the document through the chapter URL.
+
+The first run is a baseline: it fills the tables and S3 and emits no signals.
+
 ## Schema drift (do not “fix” casually)
 
 **CGA-owned columns** (app side): e.g. `organization_id`, `indexing_status`, `instrument_tier`, lifecycle/governance fields.
